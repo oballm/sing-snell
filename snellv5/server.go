@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	snell "github.com/sagernet/sing-snell"
 	"github.com/sagernet/sing-snell/internal/eof"
@@ -172,7 +173,9 @@ func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 
 type MultiService[U comparable] struct {
 	*Service
-	users map[string]U
+	// users is replaced as a whole by UpdateUsers while connections read it,
+	// so it is published atomically.
+	users atomic.Pointer[map[string]U]
 }
 
 func NewMultiService[U comparable](options ServiceOptions) (*MultiService[U], error) {
@@ -180,7 +183,10 @@ func NewMultiService[U comparable](options ServiceOptions) (*MultiService[U], er
 	if err != nil {
 		return nil, err
 	}
-	return &MultiService[U]{Service: service, users: make(map[string]U)}, nil
+	multiService := &MultiService[U]{Service: service}
+	users := make(map[string]U)
+	multiService.users.Store(&users)
+	return multiService, nil
 }
 
 func (s *MultiService[U]) UpdateUsers(users []U, userKeys [][]byte) error {
@@ -205,7 +211,7 @@ func (s *MultiService[U]) UpdateUsers(users []U, userKeys [][]byte) error {
 		}
 		userMap[keyString] = user
 	}
-	s.users = userMap
+	s.users.Store(&userMap)
 	return nil
 }
 
@@ -218,7 +224,7 @@ func (s *MultiService[U]) NewConnection(ctx context.Context, conn net.Conn, sour
 }
 
 func (s *MultiService[U]) authenticate(ctx context.Context, request snell.Request) (context.Context, error) {
-	user, loaded := s.users[string(request.ClientID)]
+	user, loaded := (*s.users.Load())[string(request.ClientID)]
 	if !loaded {
 		return nil, snell.ErrBadUserKey
 	}
