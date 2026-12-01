@@ -62,44 +62,111 @@ type MultiService[U comparable] struct {
 	// users is replaced as a whole by UpdateUsers while connections read it,
 	// so it is published atomically.
 	users atomic.Pointer[map[string]U]
+	// pskUsers holds the users who log in with a PSK of their own (no user
+	// key), see UpdateUserSet. Published atomically like users.
+	pskUsers atomic.Pointer[pskUserSet[U]]
+	// nodeFingerprint matches streams sealed with the node PSK, set when the
+	// node has one in default mode.
+	nodeFingerprint *fingerprint
 }
 
 var errInvalidUDPTunnelRequest = E.New("snell: invalid udp tunnel request")
 
+// NewMultiService creates a multi-user service. The node PSK may be left
+// empty when every user logs in with a PSK of their own (UpdateUserSet).
 func NewMultiService[U comparable](options ServerOptions) (*MultiService[U], error) {
-	service, err := NewService(options)
-	if err != nil {
-		return nil, err
+	var service *Service
+	if len(options.PSK) == 0 {
+		if options.Mode != ModeDefault && options.Mode != ModeUnshaped && options.Mode != ModeUnsafeRaw {
+			return nil, E.New("snell: unknown v6 mode: ", int(options.Mode))
+		}
+		service = &Service{mode: options.Mode, handler: options.Handler}
+	} else {
+		var err error
+		service, err = NewService(options)
+		if err != nil {
+			return nil, err
+		}
 	}
 	multiService := &MultiService[U]{Service: service}
+	if service.profile != nil {
+		multiService.nodeFingerprint = newFingerprint(service.profile)
+	}
 	users := make(map[string]U)
 	multiService.users.Store(&users)
+	multiService.pskUsers.Store(&pskUserSet[U]{})
 	return multiService, nil
 }
 
+// UpdateUsers replaces the users with ones that log in with a user key
+// under the node PSK.
 func (s *MultiService[U]) UpdateUsers(users []U, userKeys [][]byte) error {
-	if len(users) != len(userKeys) {
+	return s.UpdateUserSet(users, userKeys, nil)
+}
+
+// UpdateUserSet replaces the users. Each user logs in either with a user key
+// under the node PSK (userKeys[i], sent as the client ID: sing-box clients
+// only) or with a PSK of their own (psks[i]: any Snell client, which has
+// a single PSK setting). A user may have both. psks may be nil.
+//
+// Own-PSK users need default mode: the server tells them apart before any
+// key derivation by the PSK-determined bytes of the salt block, see
+// fingerprint.
+func (s *MultiService[U]) UpdateUserSet(users []U, userKeys [][]byte, psks [][]byte) error {
+	if len(users) != len(userKeys) || (psks != nil && len(psks) != len(users)) {
 		return E.New("snell: user/key count mismatch")
 	}
 	if len(users) == 0 {
 		return snell.ErrNoUsers
 	}
 	userMap := make(map[string]U, len(users))
+	pskSet := &pskUserSet[U]{present: make(map[U]struct{})}
+	seenPSK := make(map[string]struct{})
 	for index, user := range users {
 		key := userKeys[index]
-		if len(key) == 0 {
+		var psk []byte
+		if psks != nil {
+			psk = psks[index]
+		}
+		if len(key) == 0 && len(psk) == 0 {
 			return snell.ErrBadUserKey
 		}
-		if len(key) > 255 {
-			return E.New("snell: user key too long")
+		if len(key) > 0 {
+			if len(s.psk) == 0 {
+				return E.New("snell: user keys need a node psk")
+			}
+			if len(key) > 255 {
+				return E.New("snell: user key too long")
+			}
+			keyString := string(key)
+			if _, loaded := userMap[keyString]; loaded {
+				return snell.ErrDuplicateUserKey
+			}
+			userMap[keyString] = user
 		}
-		keyString := string(key)
-		if _, loaded := userMap[keyString]; loaded {
-			return snell.ErrDuplicateUserKey
+		if len(psk) > 0 {
+			if s.mode != ModeDefault {
+				return E.New("snell: per-user psk needs the default mode")
+			}
+			// snell-server v6.0.0b4: FUN_00138120: rejects PSKs outside the 12..255-byte range.
+			if len(psk) < 12 || len(psk) > 255 {
+				return E.New("snell: psk length must be between 12 and 255 bytes")
+			}
+			if _, loaded := seenPSK[string(psk)]; loaded || string(psk) == string(s.psk) {
+				return E.New("snell: duplicate psk")
+			}
+			seenPSK[string(psk)] = struct{}{}
+			profile := NewProfile(psk)
+			pskSet.entries = append(pskSet.entries, pskUser[U]{
+				user:        user,
+				service:     &Service{psk: psk, mode: s.mode, profile: profile, handler: s.handler},
+				fingerprint: newFingerprint(profile),
+			})
+			pskSet.present[user] = struct{}{}
 		}
-		userMap[keyString] = user
 	}
 	s.users.Store(&userMap)
+	s.pskUsers.Store(pskSet)
 	return nil
 }
 
@@ -221,8 +288,12 @@ func (s *Service) newPacketConnection(ctx context.Context, packetConn *serverPac
 }
 
 func (s *MultiService[U]) newConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
-	transport := &eof.TrackingReader{Reader: conn}
-	reader, record, err := readFirstRecord(transport, s.mode, s.psk, s.profile, N.ReadWaitOptions{})
+	service, authenticate, upstream, err := s.identify(conn)
+	if err != nil {
+		return E.Cause(err, "read request")
+	}
+	transport := &eof.TrackingReader{Reader: upstream}
+	reader, record, err := readFirstRecord(transport, service.mode, service.psk, service.profile, N.ReadWaitOptions{})
 	if err != nil {
 		return E.Cause(err, "read request")
 	}
@@ -234,12 +305,12 @@ func (s *MultiService[U]) newConnection(ctx context.Context, conn net.Conn, sour
 
 	switch request.Command {
 	case snell.CommandConnect:
-		requestCtx, err := s.authenticate(ctx, request)
+		requestCtx, err := authenticate(ctx, request)
 		if err != nil {
 			record.Release()
 			return err
 		}
-		serverConn := &serverConn{Conn: conn, service: s.Service, reader: reader}
+		serverConn := &serverConn{Conn: conn, service: service, reader: reader}
 		if record.IsEmpty() {
 			record.Release()
 		} else {
@@ -248,10 +319,10 @@ func (s *MultiService[U]) newConnection(ctx context.Context, conn net.Conn, sour
 		s.handler.NewConnectionEx(requestCtx, serverConn, source, request.Destination, onClose)
 		return nil
 	case snell.CommandConnectV2:
-		reuseSession := &serverReuseSession[U]{Conn: conn, service: s.Service, multiService: s, transport: transport, reader: reader}
+		reuseSession := &serverReuseSession[U]{Conn: conn, service: service, authenticate: authenticate, transport: transport, reader: reader}
 		return reuseSession.Serve(ctx, source, onClose, record, request)
 	case snell.CommandUDP:
-		requestCtx, err := s.authenticate(ctx, request)
+		requestCtx, err := authenticate(ctx, request)
 		if err != nil {
 			record.Release()
 			return err
@@ -264,11 +335,11 @@ func (s *MultiService[U]) newConnection(ctx context.Context, conn net.Conn, sour
 			return errInvalidUDPTunnelRequest
 		}
 		record.Release()
-		return s.newPacketConnection(requestCtx, &serverPacketConn{Conn: conn, service: s.Service, reader: reader}, source, onClose)
+		return s.newPacketConnection(requestCtx, &serverPacketConn{Conn: conn, service: service, reader: reader}, source, onClose)
 	case snell.CommandPing:
 		record.Release()
 		pong := [1]byte{snell.ReplyPong}
-		_, err = writeFirstRecord(conn, s.mode, s.psk, s.profile, pong[:])
+		_, err = writeFirstRecord(conn, service.mode, service.psk, service.profile, pong[:])
 		closeErr := conn.Close()
 		if err != nil {
 			return err
