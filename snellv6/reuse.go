@@ -640,8 +640,9 @@ func (c *reuseConn) RemoteAddr() net.Addr {
 
 type serverReuseSession[U comparable] struct {
 	net.Conn
-	service      *Service
-	multiService *MultiService[U]
+	service *Service
+	// authenticate is set on a multi-user service.
+	authenticate func(context.Context, snell.Request) (context.Context, error)
 	reader       reuse.RecordReader
 	writer       reuse.RecordWriter
 }
@@ -657,8 +658,8 @@ func (s *serverReuseSession[U]) Serve(ctx context.Context, source M.Socksaddr, o
 	}
 	for {
 		requestCtx := ctx
-		if s.multiService != nil && request.Command != snell.CommandPing {
-			requestCtx, err = s.multiService.authenticate(ctx, request)
+		if s.authenticate != nil && request.Command != snell.CommandPing {
+			requestCtx, err = s.authenticate(ctx, request)
 			if err != nil {
 				record.Release()
 				s.Conn.Close()
